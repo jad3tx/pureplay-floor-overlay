@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Floor Projector Calibration</title>
+<!--
+  Drag the boxes and number tiles to match what you see on the floor. Every change is sent live
+  to the floor overlay through obs-websocket; "Save" stores it in the OBS profile so it survives restarts.
+  The preview on the left is the real floor.html (with sample numbers) embedded in an iframe.
+  Open as: calibrate.html?pw=<obs-websocket password>  (add &w=..&h=.. if your floor is not 720x1280)
+-->
+<style>
+  :root { --bg: #14171c; --panel: #1d2128; --line: #2c323c; --fg: #e8ecf2; --dim: #8a94a6; --acc: #36e07a; --lm: #ff5151; --zone: #36e07a; --tile: #4dd2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; background: var(--bg); color: var(--fg); font: 15px "Segoe UI", Arial, sans-serif; }
+  #left { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; min-width: 0; }
+  #floorBox { position: relative; background: #000; outline: 2px solid #4dd2ff; overflow: hidden; }
+  #floorFrame { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; pointer-events: none; }
+  #floorSvg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; user-select: none; }
+  #right { width: 420px; background: var(--panel); border-left: 1px solid var(--line); padding: 18px 20px; overflow-y: auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 13px; letter-spacing: 2px; color: var(--dim); margin: 22px 0 10px; text-transform: uppercase; }
+  p.hint { color: var(--dim); margin: 4px 0 0; line-height: 1.45; font-size: 13.5px; }
+  #status { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: #2a1d1d; color: #ff9b9b; font-size: 13.5px; }
+  #status.ok { background: #1b2a20; color: #8ef0b0; }
+  label.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 9px 0; }
+  input[type=range] { width: 170px; } input[type=number] { width: 70px; background: #111; color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+  select, button { background: #2a303a; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
+  button:hover { background: #343b47; } button.primary { background: #1f7a45; border-color: #2a9d5a; font-weight: 700; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; } .seg button.on { background: #2f5d8a; border-color: #4a86c0; }
+  #saved { color: var(--acc); font-size: 13px; margin-left: 8px; opacity: 0; transition: opacity .3s; } #saved.show { opacity: 1; }
+  kbd { background: #2a303a; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+  table#tiles { width: 100%; border-collapse: collapse; font-size: 14px; }
+  #tiles th { color: var(--dim); font-weight: 600; font-size: 12px; letter-spacing: 1px; text-align: center; padding: 4px; }
+  #tiles th:first-child { text-align: left; }
+  #tiles td { padding: 3px 4px; text-align: center; border-top: 1px solid var(--line); }
+  #tiles td:first-child { text-align: left; cursor: pointer; }
+  #tiles tr.sel td { background: #233246; }
+  #tiles tr.over td:first-child::after { content: ' ⚠'; color: #ffb84d; }
+  #selBox { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #161a20; border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div id="left"><div id="floorBox">
+  <iframe id="floorFrame"></iframe>
+  <svg id="floorSvg"></svg>
+</div></div>
+<div id="right">
+  <h1>Floor calibration</h1>
+  <p class="hint">Look at the floor while you drag. Line the <b style="color:var(--lm)">red box</b> up over your launch monitor (it is projected black) and the <b style="color:var(--zone)">green box</b> where the ball should sit. Drag any <b style="color:var(--tile)">number</b> to move it; drag the corner dot of the selected item to resize. Arrow keys nudge the selected item (<kbd>Shift</kbd> = 10 px).</p>
+  <div id="status">Connecting to OBS…</div>
+
+  <h2>Numbers</h2>
+  <label class="row"><span><input type="checkbox" id="numbers"> Show numbers</span><button id="arrange" title="Lay out every shown tile in free space, away from the launch monitor, ball and stance">Auto-arrange</button></label>
+  <table id="tiles"><thead><tr><th>Item</th><th>Show</th><th>Label</th><th>Faces</th></tr></thead><tbody></tbody></table>
+  <div id="selBox">
+    <div id="selName" style="font-weight:700">Click a number to select it</div>
+    <label class="row">Size <span><input type="range" id="tileSize" min="30" max="180" step="5"> <span id="tileSizeV"></span></span></label>
+    <div class="row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:9px 0">Top of text points
+      <span class="btns seg" id="rotSeg"><button data-r="0" title="Normal">↑</button><button data-r="90" title="Turned right">→</button><button data-r="180" title="Upside down">↓</button><button data-r="270" title="Turned left">←</button></span>
+    </div>
+    <button id="rotAll">Turn every number this way</button>
+  </div>
+  <p class="hint">Arrows match the preview on the left: the top of the text points that way, so a person standing on the opposite side reads it the right way up. Press <kbd>R</kbd> to turn the selected number 90°.</p>
+  <p class="hint">⚠ = the tile overlaps the launch monitor, ball zone or stance area.</p>
+
+  <h2>Alignment</h2>
+  <label class="row">Target direction <span><input type="number" id="aimNum" step="0.5"> °</span></label>
+  <input type="range" id="aim" min="-180" max="180" step="0.5" style="width:100%">
+  <div class="btns seg" id="aimQuick" style="margin-top:8px">
+    <button data-a="0">↑ Up</button><button data-a="90">→ Right</button><button data-a="180">↓ Down</button><button data-a="-90">← Left</button>
+  </div>
+  <p class="hint">Set the target line so it is <b>square to the launch monitor</b> — usually along the monitor's long edge, pointing at the screen.</p>
+  <label class="row"><span><input type="checkbox" id="lines"> Target line + arrows</span></label>
+  <label class="row"><span><input type="checkbox" id="ballLine"> Ball-position line</span></label>
+  <label class="row"><span><input type="checkbox" id="stance"> Foot line</span></label>
+  <label class="row"><span><input type="checkbox" id="guideText"> Words on guides (FEET, LAUNCH MONITOR, HITTING ZONE)</span></label>
+  <label class="row">Foot line distance <span><input type="range" id="stanceOffset" min="80" max="400" step="2"></span></label>
+  <div class="btns seg" id="sideSeg"><button data-s="-1">Golfer on left of line</button><button data-s="1">Golfer on right</button></div>
+
+  <h2>Zones</h2>
+  <label class="row"><span><input type="checkbox" id="zoneShow"> Show hitting zone</span></label>
+  <label class="row"><span><input type="checkbox" id="zReticle"> Crosshair (reticle) in the hitting zone</span></label>
+  <label class="row"><span><input type="checkbox" id="lmShow"> Black out launch monitor</span></label>
+  <label class="row">Launch monitor <span>w <input type="number" id="lmW"> h <input type="number" id="lmH"></span></label>
+  <label class="row">Hitting zone <span>w <input type="number" id="zW"> h <input type="number" id="zH"></span></label>
+  <label class="row">Fill hitting zone
+    <span><select id="zFill"><option value="none">No fill (outline only)</option><option value="#ffffff">White</option><option value="status">Ready colour (green / amber / red)</option><option value="custom">Custom colour…</option></select>
+    <input type="color" id="zFillColor" value="#ffffff" style="width:36px;height:30px;padding:0;border:0;background:none;vertical-align:middle"></span></label>
+  <label class="row">Fill brightness <span><input type="range" id="zFillOp" min="10" max="100" step="5"> <span id="zFillOpV"></span></span></label>
+  <p class="hint">A solid fill gives the launch monitor a bright, steady patch to see the ball against. The fill doesn't pulse; only the outline does.</p>
+
+  <h2>Save</h2>
+  <div class="btns"><button class="primary" id="save">Save layout</button><button id="reset">Reset to defaults</button><span id="saved">Saved ✓</span></div>
+  <p class="hint">Saved layouts load automatically whenever OBS starts. The grid on the floor disappears when you close this page. Unsaved changes are lost if OBS restarts.</p>
+
+  <h2>Try the celebrations</h2>
+  <div class="btns"><button data-c="birdie">Birdie</button><button data-c="eagle">Eagle</button><button data-c="ace">Hole in one</button></div>
+</div>
+
+<script>
+(() => {
+  const q = new URLSearchParams(location.search);
+  const PW = q.get('pw') || '';
+  const PORT = q.get('port') || '4455';
+  const $ = id => document.getElementById(id);
+  // Floor size: must match floor.html's w/h (the OBS browser source size). Default 720x1280 portrait.
+  const W = Math.max(200, +q.get('w') || 720), H = Math.max(200, +q.get('h') || 1280);
+  $('floorSvg').setAttribute('viewBox', `0 0 ${W} ${H}`);
+  Object.assign($('floorFrame').style, { width: W + 'px', height: H + 'px' });
+  $('floorFrame').src = `floor.html?preview=1&w=${W}&h=${H}` + (q.get('units') ? '&units=' + encodeURIComponent(q.get('units')) : '');
+  const DEFAULT = { v: 2, lm: { x: Math.round(W / 2 - 110), y: H - 220, w: 220, h: 130, show: true }, zone: { x: Math.round(W / 2 - 60), y: H - 400, w: 120, h: 120, show: true },
+    aimDeg: 0, lines: true, stance: true, stanceOffset: 190, stanceSide: -1, ballLine: true, numbers: true, guideText: true, pad: 24 };
+  const TILES = [['status', 'Ready banner', false], ['hole', 'Hole / par / yards / to pin', true], ['player', 'Player', false],
+    ['club', 'Club', true], ['carry', 'Carry', true], ['total', 'Total', true], ['offline', 'Offline', true],
+    ['ball', 'Ball speed', true], ['clubspd', 'Club speed', true], ['smash', 'Smash', true], ['launch', 'Launch', true],
+    ['spin', 'Spin', true], ['axis', 'Spin axis', true], ['apex', 'Apex', true], ['desc', 'Descent', true],
+    ['path', 'Club path', true], ['wind', 'Wind', true], ['lie', 'Lie', true]];
+  const NAME = Object.fromEntries(TILES.map(t => [t[0], t[1]]));
+  let L = JSON.parse(JSON.stringify(DEFAULT));
+  let selected = 'zone', ws = null, ready = false, reqId = 0, rects = {}, frameReady = false, loaded = false;
+
+  // ---------- preview iframe (real floor.html) ----------
+  const frame = $('floorFrame');
+  const fit = () => {
+    const box = $('floorBox'), left = $('left'), k = Math.min((left.clientWidth - 32) / W, (left.clientHeight - 32) / H);
+    box.style.width = W * k + 'px'; box.style.height = H * k + 'px'; frame.style.transform = `scale(${k})`;
+  };
+  window.addEventListener('resize', fit); fit();
+  const toFrame = (m) => { if (frameReady) frame.contentWindow.postMessage(m, '*'); };
+  function arrange() { toFrame({ pp: 'arrange', layout: L }); }
+  window.addEventListener('message', (e) => {
+    if (e.source !== frame.contentWindow) return;
+    const m = e.data || {};
+    if (m.pp === 'ready') { frameReady = true; fit(); if (loaded && !L.tiles) arrange(); else toFrame({ pp: 'layout', layout: L }); }
+    else if (m.pp === 'rects') { rects = m.rects; draw(); renderTable(); }
+    else if (m.pp === 'arranged') { L.tiles = m.tiles; changed(); }
+  });
+
+  // ---------- OBS websocket ----------
+  async function sha(s) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return btoa(String.fromCharCode(...new Uint8Array(b))); }
+  function setStatus(t, ok) { $('status').textContent = t; $('status').className = ok ? 'ok' : ''; }
+  function req(type, data) { if (ready) ws.send(JSON.stringify({ op: 6, d: { requestType: type, requestId: type + (++reqId), requestData: data } })); }
+  function broadcast(obj) { req('BroadcastCustomEvent', { eventData: obj }); }
+  let sendTimer = null;
+  function push(save) {
+    if (!L.tiles) return;   // wait until the tiles exist so the floor doesn't flash a different arrangement
+    clearTimeout(sendTimer);
+    sendTimer = setTimeout(() => broadcast({ pp: 'floorLayout', layout: Object.assign({}, L, { calib: true, sel: selected }), save: !!save }), 30);
+  }
+  function connect() {
+    ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+    ws.onmessage = async (e) => {
+      const m = JSON.parse(e.data);
+      if (m.op === 0) {
+        const d = { rpcVersion: 1, eventSubscriptions: 0 };
+        if (m.d.authentication) d.authentication = await sha((await sha(PW + m.d.authentication.salt)) + m.d.authentication.challenge);
+        ws.send(JSON.stringify({ op: 1, d }));
+      } else if (m.op === 2) {
+        ready = true; setStatus('Connected to OBS — changes show on the floor live', true);
+        ws.send(JSON.stringify({ op: 6, d: { requestType: 'GetPersistentData', requestId: 'load', requestData: { realm: 'OBS_WEBSOCKET_DATA_REALM_PROFILE', slotName: 'ppFloorLayout' } } }));
+      } else if (m.op === 7 && m.d.requestId === 'load') {
+        if (loaded) return;
+        loaded = true;
+        const v = m.d.responseData && m.d.responseData.slotValue;
+        if (v && typeof v === 'object') L = Object.assign(JSON.parse(JSON.stringify(DEFAULT)), v);
+        if (L.data === 'off' && v && v.numbers === undefined) L.numbers = false;
+        delete L.calib; delete L.data; delete L.sel;
+        syncControls();
+        if (!L.tiles) arrange(); else { toFrame({ pp: 'layout', layout: L }); push(); }
+        draw();
+      }
+    };
+    ws.onclose = (e) => { ready = false; setStatus(e.code === 4009 ? 'Wrong OBS websocket password (pw=… in the address)' : 'Not connected to OBS — is it running? Retrying…'); setTimeout(connect, 3000); };
+  }
+  setInterval(() => { if (ready) push(); }, 3000);   // heartbeat keeps the floor grid on while this page is open
+  window.addEventListener('beforeunload', () => { if (ready && L.tiles) ws.send(JSON.stringify({ op: 6, d: { requestType: 'BroadcastCustomEvent', requestId: 'bye',
+    requestData: { eventData: { pp: 'floorLayout', layout: Object.assign({}, L, { calib: false, sel: null }) } } } })); });
+
+  // ---------- overlap check (same obstacles floor.html's auto-arrange avoids) ----------
+  function obstacles() {
+    const out = [], pad = L.pad || 24, z = L.zone;
+    for (const b of [L.lm, z]) if (b && b.show !== false) out.push([b.x - pad / 2, b.y - pad / 2, b.w + pad, b.h + pad]);
+    if (L.stance && z) {
+      const a = L.aimDeg * Math.PI / 180, dir = [Math.sin(a), -Math.cos(a)], perp = [Math.cos(a), Math.sin(a)];
+      const cx0 = z.x + z.w / 2, cy0 = z.y + z.h / 2, s = L.stanceOffset * (L.stanceSide || -1), n = Math.max(1, Math.ceil(Math.abs(s) / 40));
+      for (let t = -230; t <= 230; t += 40) for (let i = 0; i <= n; i++) {
+        const p = [cx0 + dir[0] * t + perp[0] * s * i / n, cy0 + dir[1] * t + perp[1] * s * i / n]; out.push([p[0] - 20, p[1] - 20, 40, 40]);
+      }
+    }
+    return out;
+  }
+  const hit = (r, o) => r[0] < o[0] + o[2] && r[0] + r[2] > o[0] && r[1] < o[1] + o[3] && r[1] + r[3] > o[1];
+  function overlaps() {
+    const obs = obstacles(), bad = {};
+    if (L.numbers === false) return bad;
+    for (const id in rects) { const r = rects[id]; if (r[4] && obs.some(o => hit(r, o))) bad[id] = true; }
+    return bad;
+  }
+
+  // ---------- drawing: handles over the live preview ----------
+  const svg = $('floorSvg');
+  function draw() {
+    let h = '';
+    const bad = overlaps();
+    if (L.numbers !== false) for (const id in rects) {
+      const [x, y, w, hh, show] = rects[id]; if (!show) continue;
+      const sel = selected === 't:' + id, col = bad[id] ? '#ffb84d' : '#4dd2ff';
+      h += `<g data-k="t:${id}" style="cursor:move"><rect x="${x}" y="${y}" width="${w}" height="${hh}" fill="rgba(77,210,255,0.001)"
+              stroke="${col}" stroke-width="${sel ? 4 : 2}" ${sel ? '' : 'stroke-dasharray="6 6"'} opacity="${sel ? 1 : .55}"/>
+            ${sel ? `<circle data-h="t:${id}" cx="${x + w}" cy="${y + hh}" r="14" fill="${col}" stroke="#000" stroke-width="3" style="cursor:nwse-resize"/>` : ''}</g>`;
+    }
+    const box = (b, key, col, label) => {
+      const sel = selected === key;
+      return `<g data-k="${key}" style="cursor:move" opacity="${b.show === false ? .35 : 1}">
+        <rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="${key === 'zone' ? 18 : 4}" fill="${col}" fill-opacity="${key === 'lm' ? .35 : .12}" stroke="${col}" stroke-width="${sel ? 6 : 4}" ${sel ? '' : 'stroke-dasharray="10 6"'}/>
+        <text x="${b.x + b.w / 2}" y="${b.y + b.h / 2 + 8}" fill="${col}" font-size="22" font-weight="800" text-anchor="middle" pointer-events="none">${label}</text>
+        <circle data-h="${key}" cx="${b.x + b.w}" cy="${b.y + b.h}" r="16" fill="${col}" stroke="#000" stroke-width="3" style="cursor:nwse-resize"/></g>`;
+    };
+    h += box(L.lm, 'lm', '#ff5151', L.lm.w > 150 ? 'LAUNCH MONITOR' : 'LM') + box(L.zone, 'zone', '#36e07a', 'BALL');
+    svg.innerHTML = h;
+  }
+
+  // ---------- tile table ----------
+  function renderTable() {
+    const bad = overlaps(), tb = document.querySelector('#tiles tbody');
+    if (!tb.children.length) {
+      tb.innerHTML = TILES.map(([id, name, hasLabel]) => `<tr data-id="${id}"><td>${name}</td>
+        <td><input type="checkbox" data-f="show"></td><td>${hasLabel ? '<input type="checkbox" data-f="label">' : '<span style="color:#555">—</span>'}</td>
+        <td><button data-rot style="padding:1px 10px" title="Turn 90°">↑</button></td></tr>`).join('');
+      tb.querySelectorAll('tr').forEach(tr => {
+        const id = tr.dataset.id;
+        tr.cells[0].onclick = () => { selected = 't:' + id; afterSelect(); };
+        tr.querySelector('[data-rot]').onclick = () => { if (!L.tiles) return; selected = 't:' + id; setRot(id, (L.tiles[id].r || 0) + 90); changed(); };
+        tr.querySelectorAll('input').forEach(inp => inp.onchange = () => {
+          if (!L.tiles) return;
+          L.tiles[id][inp.dataset.f] = inp.checked; selected = 't:' + id; changed();
+        });
+      });
+    }
+    tb.querySelectorAll('tr').forEach(tr => {
+      const t = L.tiles && L.tiles[tr.dataset.id]; if (!t) return;
+      tr.querySelector('[data-f=show]').checked = t.show !== false;
+      const lb = tr.querySelector('[data-f=label]'); if (lb) lb.checked = t.label !== false;
+      tr.querySelector('[data-rot]').textContent = ARROW[norm(t.r)];
+      tr.classList.toggle('sel', selected === 't:' + tr.dataset.id);
+      tr.classList.toggle('over', !!bad[tr.dataset.id]);
+    });
+    const sid = selected.startsWith('t:') ? selected.slice(2) : null;
+    $('selName').textContent = sid ? NAME[sid] : (selected === 'lm' ? 'Launch monitor box' : 'Ball / hitting zone box');
+    $('tileSize').disabled = !sid;
+    document.querySelectorAll('#rotSeg button, #rotAll').forEach(b => b.disabled = !sid);
+    if (sid && L.tiles) { const s = Math.round((L.tiles[sid].s || 1) * 100); $('tileSize').value = s; $('tileSizeV').textContent = s + '%'; }
+    else $('tileSizeV').textContent = '';
+    const cur = sid && L.tiles ? norm(L.tiles[sid].r) : -1;
+    document.querySelectorAll('#rotSeg button').forEach(b => b.classList.toggle('on', +b.dataset.r === cur));
+  }
+  const ARROW = { 0: '↑', 90: '→', 180: '↓', 270: '←' };
+  const norm = r => ((Math.round((r || 0) / 90) * 90) % 360 + 360) % 360;
+  // Turn a tile and keep it centred where it was (its footprint swaps width/height on 90° turns).
+  function setRot(id, r) {
+    const t = L.tiles[id], nr = norm(r), rc = rects[id];
+    if (rc && (norm(t.r) % 180) !== (nr % 180)) {
+      const cx = rc[0] + rc[2] / 2, cy = rc[1] + rc[3] / 2;
+      t.x = Math.round(cx - rc[3] / 2); t.y = Math.round(cy - rc[2] / 2);
+      rects[id] = [t.x, t.y, rc[3], rc[2], rc[4], nr];   // until the preview reports back
+    }
+    t.r = nr;
+  }
+  function afterSelect() { draw(); renderTable(); push(); }
+
+  // ---------- dragging ----------
+  let drag = null;
+  const toFloor = (e) => { const r = svg.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; };
+  const item = key => key.startsWith('t:') ? L.tiles[key.slice(2)] : L[key];
+  svg.addEventListener('pointerdown', (e) => {
+    const h = e.target.getAttribute('data-h'), g = e.target.closest('g[data-k]');
+    if (!g) return;
+    const key = g.getAttribute('data-k'); selected = key;
+    const [x, y] = toFloor(e), b = item(key);
+    if (key.startsWith('t:')) {
+      const r = rects[key.slice(2)];
+      drag = { key, resize: !!h, ox: x - b.x, oy: y - b.y, baseW: r ? r[2] / (b.s || 1) : 200 };
+    } else drag = { key, resize: !!h, ox: x - (h ? b.x + b.w : b.x), oy: y - (h ? b.y + b.h : b.y) };
+    svg.setPointerCapture(e.pointerId); afterSelect();
+  });
+  svg.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const [x, y] = toFloor(e), b = item(drag.key);
+    if (drag.key.startsWith('t:')) {
+      if (drag.resize) b.s = Math.round(Math.max(.3, Math.min(1.8, (x - b.x) / drag.baseW)) * 100) / 100;
+      else { b.x = Math.round(Math.min(W - 20, Math.max(-100, x - drag.ox))); b.y = Math.round(Math.min(H - 20, Math.max(-60, y - drag.oy))); }
+    } else if (drag.resize) { b.w = Math.max(30, Math.round(x - drag.ox - b.x)); b.h = Math.max(30, Math.round(y - drag.oy - b.y)); }
+    else { b.x = Math.round(Math.min(W - 20, Math.max(-b.w + 20, x - drag.ox))); b.y = Math.round(Math.min(H - 20, Math.max(-b.h + 20, y - drag.oy))); }
+    changed();
+  });
+  svg.addEventListener('pointerup', () => { drag = null; });
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+    const step = e.shiftKey ? 10 : 1, b = item(selected); if (!b) return;
+    if ((e.key === 'r' || e.key === 'R') && selected.startsWith('t:')) { setRot(selected.slice(2), (b.r || 0) + (e.shiftKey ? -90 : 90)); changed(); return; }
+    const mv = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+    if (mv) { b.x += mv[0]; b.y += mv[1]; e.preventDefault(); changed(); }
+  });
+
+  // ---------- controls ----------
+  function syncControls() {
+    $('aim').value = L.aimDeg; $('aimNum').value = L.aimDeg;
+    for (const k of ['lines', 'ballLine', 'stance']) $(k).checked = !!L[k];
+    $('guideText').checked = L.guideText !== false; $('numbers').checked = L.numbers !== false;
+    $('zoneShow').checked = L.zone.show !== false; $('zReticle').checked = L.zone.reticle !== false;$('lmShow').checked = L.lm.show !== false;
+    $('stanceOffset').value = L.stanceOffset;
+    const f = L.zone.fill || 'none', preset = ['none', '#ffffff', 'status'].includes(f.toLowerCase());
+    $('zFill').value = preset ? f.toLowerCase() : 'custom';
+    $('zFillColor').style.visibility = preset ? 'hidden' : 'visible'; if (!preset) $('zFillColor').value = f;
+    const op = Math.round((L.zone.fillOpacity ?? 1) * 100); $('zFillOp').value = op; $('zFillOpV').textContent = op + '%';
+    $('zFillOp').disabled = f === 'none';
+    $('lmW').value = L.lm.w; $('lmH').value = L.lm.h; $('zW').value = L.zone.w; $('zH').value = L.zone.h;
+    document.querySelectorAll('#sideSeg button').forEach(b => b.classList.toggle('on', +b.dataset.s === L.stanceSide));
+    document.querySelectorAll('#aimQuick button').forEach(b => b.classList.toggle('on', +b.dataset.a === L.aimDeg));
+    renderTable();
+  }
+  function changed() { syncControls(); toFrame({ pp: 'layout', layout: L }); draw(); push(); }
+  $('aim').oninput = (e) => { L.aimDeg = +e.target.value; changed(); };
+  $('aimNum').oninput = (e) => { L.aimDeg = +e.target.value || 0; changed(); };
+  document.querySelectorAll('#aimQuick button').forEach(b => b.onclick = () => { L.aimDeg = +b.dataset.a; changed(); });
+  document.querySelectorAll('#sideSeg button').forEach(b => b.onclick = () => { L.stanceSide = +b.dataset.s; changed(); });
+  for (const k of ['lines', 'ballLine', 'stance', 'guideText', 'numbers']) $(k).onchange = (e) => { L[k] = e.target.checked; changed(); };
+  $('zoneShow').onchange = (e) => { L.zone.show = e.target.checked; changed(); };
+  $('lmShow').onchange = (e) => { L.lm.show = e.target.checked; changed(); };
+  $('zReticle').onchange = (e) => { L.zone.reticle = e.target.checked; changed(); };
+  $('zFill').onchange =(e) => { L.zone.fill = e.target.value === 'custom' ? $('zFillColor').value : e.target.value; if (e.target.value === 'custom') $('zFillColor').click(); changed(); };
+  $('zFillColor').oninput = (e) => { L.zone.fill = e.target.value; changed(); };
+  $('zFillOp').oninput = (e) => { L.zone.fillOpacity = +e.target.value / 100; changed(); };
+  $('stanceOffset').oninput = (e) => { L.stanceOffset = +e.target.value; changed(); };
+  document.querySelectorAll('#rotSeg button').forEach(b => b.onclick = () => {
+    if (selected.startsWith('t:') && L.tiles) { setRot(selected.slice(2), +b.dataset.r); changed(); }
+  });
+  $('rotAll').onclick = () => {
+    if (!selected.startsWith('t:') || !L.tiles) return;
+    const r = norm(L.tiles[selected.slice(2)].r);
+    for (const id in L.tiles) setRot(id, r);
+    changed();
+  };
+  $('tileSize').oninput =(e) => { const b = item(selected); if (b && selected.startsWith('t:')) { b.s = +e.target.value / 100; changed(); } };
+  $('arrange').onclick = () => {
+    if (L.tiles && !confirm('Re-arrange all shown numbers automatically? Your current positions and sizes will be replaced.')) return;
+    if (L.tiles) for (const id in L.tiles) L.tiles[id].s = 1;
+    arrange();
+  };
+  for (const [id, k, f] of [['lmW', 'lm', 'w'], ['lmH', 'lm', 'h'], ['zW', 'zone', 'w'], ['zH', 'zone', 'h']])
+    $(id).oninput = (e) => { L[k][f] = Math.max(30, +e.target.value || 30); changed(); };
+  $('save').onclick = () => {
+    if (!L.tiles) return;
+    const clean = Object.assign({}, L); delete clean.calib; delete clean.sel;
+    req('SetPersistentData', { realm: 'OBS_WEBSOCKET_DATA_REALM_PROFILE', slotName: 'ppFloorLayout', slotValue: clean });
+    push(true);
+    $('saved').classList.add('show'); setTimeout(() => $('saved').classList.remove('show'), 2000);
+  };
+  $('reset').onclick = () => {
+    if (!confirm('Reset launch monitor, ball zone, alignment and all numbers to the defaults? (Nothing is saved until you press Save.)')) return;
+    L = JSON.parse(JSON.stringify(DEFAULT)); syncControls(); arrange();
+  };
+  document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => broadcast({ pp: 'celebrate', tier: b.dataset.c }));
+
+  syncControls(); draw();
+  if (q.get('offline') === '1') { loaded = true; setStatus('Offline preview (not connected to OBS)'); if (frameReady) arrange(); }
+  else connect();
+})();
+</script>
+</body>
+</html>

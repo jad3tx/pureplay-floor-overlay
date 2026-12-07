@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pureplay Floor Overlay</title>
+<!--
+  Floor-projector overlay for Pureplay Golf, driven by the OBS "Pureplay" plugin.
+  The plugin forwards game events as obs-websocket VendorEvents (vendor "pureplay");
+  this page connects to obs-websocket and renders them for a floor projector.
+  Layout (launch monitor, hitting zone, alignment, every number tile) is edited in calibrate.html.
+
+  URL options (append to the file URL, e.g. floor.html?pw=SECRET&units=metric):
+    pw=...         obs-websocket password (required when auth is on)
+    port=4455      obs-websocket port
+    w=720&h=1280   floor size in pixels; must match the OBS browser source size (and calibrate.html's w/h)
+    bg=transparent see-through background (layer over GSPro screen-capture crops); launch monitor box stays black
+    numbers=0      hide the number tiles (guides, launch monitor blackout and celebrations only)
+    layer=guides   only alignment lines + hitting zone (layer it below screen-capture crops)
+    layer=top      only launch monitor blackout + celebrations (layer it above everything)
+    zone=green     hitting zone always green (when no Pureplay ready/in-flight events arrive, e.g. GSPro)
+    units=imperial|metric
+    rotate=0|180   flip the whole image upside down (for projector orientation)
+    mirror=1       mirror horizontally (rear/ceiling-mount projectors)
+    demo=1         play fake shots so you can check alignment without hitting balls
+-->
+<style>
+  :root {
+    --fw: 720px; --fh: 1280px;
+    --fg: #ffffff; --dim: #8a94a6; --accent: #36e07a; --warn: #ffc23d; --bad: #ff5151;
+    --panel: rgba(255,255,255,0.06); --line: rgba(255,255,255,0.14);
+  }
+  html, body { margin: 0; width: var(--fw); height: var(--fh); background: #000; overflow: hidden;
+    font-family: "Segoe UI", "Bahnschrift", Arial, sans-serif; color: var(--fg); }
+  #floor { position: absolute; inset: 0; width: var(--fw); height: var(--fh); transform-origin: 50% 50%; overflow: hidden; }
+  #dataWrap { position: absolute; z-index: 3; left: 0; top: 0; width: var(--fw); height: var(--fh); pointer-events: none; }
+  #dataWrap.off { display: none; }
+  /* Every number is its own tile, positioned/sized from the saved layout (calibrate.html). */
+  .tile { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #000; box-sizing: border-box; }
+  .tile.hide { display: none; }
+  .tile.nolabel .k { display: none; }
+  .tile.sel { outline: 4px dashed #4dd2ff; outline-offset: 4px; }
+  .tile > .k { font-size: 26px; letter-spacing: 6px; color: var(--dim); font-weight: 600; text-align: center; }
+  .tile[data-t=status], .tile[data-t=hole], .tile[data-t=player] { width: 640px; }
+  .tile[data-t=club]  { min-width: 220px; text-align: center; }
+  .tile[data-t=carry] { min-width: 380px; text-align: center; }
+  .tile[data-t=offline] { width: 230px; }
+  .tile[data-t=wind], .tile[data-t=lie] { width: 300px; }
+  #guides { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+  #lmMask { position: absolute; z-index: 60; background: #000; display: none; }
+  #lmMask.calib { outline: 3px dashed #ff5151; outline-offset: -3px; }
+  #lmMask.calib.notext::after { content: none; }
+  #lmMask.calib::after { content: 'LAUNCH MONITOR'; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #ff5151; font-size: 22px; font-weight: 800; letter-spacing: 2px; text-align: center; }
+  .row { display: flex; align-items: center; justify-content: space-between; }
+
+  /* Launch monitor status */
+  #lm { border-radius: 22px; padding: 14px 22px; font-size: 40px; font-weight: 800; letter-spacing: 3px;
+    text-align: center; border: 4px solid var(--line); color: var(--dim); transition: all .25s; }
+  #lm.ready { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 40px rgba(54,224,122,.35); }
+  #lm.wait  { border-color: var(--warn); color: var(--warn); }
+  #lm.bad   { border-color: var(--bad); color: var(--bad); }
+
+  /* Hole + player */
+  #hole { font-size: 40px; font-weight: 700; gap: 18px; }
+  #hole .k { color: var(--dim); font-weight: 500; font-size: 26px; display: block; letter-spacing: 2px; }
+  #hole > div { text-align: center; flex: 1; }
+  #player { font-size: 38px; font-weight: 700; gap: 16px; padding: 14px 22px; border-radius: 18px; background: var(--panel); }
+  #player .swatch { width: 26px; height: 26px; border-radius: 50%; background: var(--dim); flex: none; }
+  #player .name { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #player .meta { color: var(--dim); font-size: 30px; font-weight: 600; }
+
+  /* Carry + club */
+  #carry { font-size: 170px; font-weight: 800; line-height: .95; font-variant-numeric: tabular-nums; transition: color .3s; }
+  #carry.projected { color: var(--dim); }
+  #club { font-size: 34px; font-weight: 700; color: var(--accent); letter-spacing: 3px; min-height: 40px; }
+
+  /* Stat tiles */
+  .stat { width: 200px; background: #101112; border-radius: 16px; padding: 12px 8px; text-align: center; }
+  .stat .v { font-size: 46px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.05; white-space: nowrap; }
+  .stat .u { font-size: 22px; color: var(--dim); margin-left: 4px; font-weight: 600; }
+  .stat .k { font-size: 21px; color: var(--dim); letter-spacing: 2px; margin-top: 4px; }
+  #offline { font-size: 40px; }
+
+  /* Conditions */
+  .cond { background: #101112; border-radius: 18px; padding: 14px 18px; display: flex; align-items: center; gap: 16px; }
+  #windArrow { width: 64px; height: 64px; flex: none; transition: transform .5s; }
+  .ctext { font-size: 30px; font-weight: 700; line-height: 1.2; }
+  .ctext .k { display: block; font-size: 20px; color: var(--dim); letter-spacing: 2px; font-weight: 600; }
+
+  /* ===== Celebrations (birdie / eagle / ace) ===== */
+  #celebrate { position: absolute; z-index: 40; inset: 0; width: var(--fw); height: var(--fh); overflow: hidden; pointer-events: none;
+    background: rgba(0,0,0,.95); opacity: 0; visibility: hidden; transition: opacity .5s, visibility 0s linear .5s; --c: #36e0c8; }
+  #celebrate.show { opacity: 1; visibility: visible; transition: opacity .25s; }
+  #celebrate.show.pulse { animation: borderPulse 1.1s ease-in-out infinite; }
+  #celCanvas { position: absolute; inset: 0; z-index: 3; }
+  #celRays { position: absolute; left: 50%; top: 46%; width: 1700px; height: 1700px; z-index: 0; opacity: 0;
+    transform: translate(-50%,-50%); border-radius: 50%;
+    -webkit-mask: radial-gradient(circle, #000 0, #000 18%, transparent 62%); mask: radial-gradient(circle, #000 0, #000 18%, transparent 62%); }
+  #celebrate.rays #celRays { opacity: .55; animation: spin 14s linear infinite; }
+  #celRings { position: absolute; left: 50%; top: 46%; z-index: 1; }
+  #celRings i { position: absolute; left: 0; top: 0; border: 12px solid var(--c); border-radius: 50%;
+    transform: translate(-50%,-50%); opacity: 0; animation: ring 1.8s cubic-bezier(.15,.6,.3,1) forwards; }
+  #celFlash { position: absolute; inset: 0; z-index: 5; background: var(--c); opacity: 0; }
+  #celFlash.go { animation: flash .32s ease-out forwards; }
+  #celText { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; padding: 0 30px; box-sizing: border-box; }
+  #celKicker { font-size: 38px; font-weight: 800; letter-spacing: 10px; color: var(--c); opacity: 0; text-shadow: 0 0 18px var(--c); }
+  #celBig { font-weight: 900; line-height: .92; letter-spacing: 2px; margin: 14px 0 10px; color: #fff; white-space: nowrap;
+    text-shadow: 0 0 30px var(--c), 0 0 70px var(--c); }
+  #celBig .line { display: block; }
+  #celBig .ch { display: inline-block; opacity: 0; }
+  #celSub { font-size: 64px; font-weight: 900; padding: 6px 34px; border-radius: 60px; border: 5px solid var(--c); color: var(--c);
+    margin: 18px 0 26px; opacity: 0; box-shadow: 0 0 30px var(--c), inset 0 0 20px var(--c); }
+  #celName { font-size: 58px; font-weight: 800; color: #fff; opacity: 0; max-width: calc(var(--fw) - 60px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #celDetail { font-size: 30px; color: #b8c0cc; margin-top: 10px; letter-spacing: 3px; opacity: 0; }
+
+  .slam   { animation: slam .75s cubic-bezier(.2,.9,.3,1.25) forwards; }
+  .drop   { animation: dropIn .7s cubic-bezier(.25,1.4,.5,1) forwards; }
+  .rise   { animation: rise .6s ease-out forwards; }
+  .beat   { animation: rise .5s ease-out forwards, heartbeat 1.2s ease-in-out .6s infinite; }
+  .gold   { background: linear-gradient(100deg, #b8860b 15%, #fff6c8 38%, #ffd34d 50%, #b8860b 68%, #ffe58a 85%);
+            background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important;
+            text-shadow: none !important; filter: drop-shadow(0 0 22px rgba(255,200,60,.8)); animation: shimmer 2.2s linear infinite; }
+  .gold.slam { animation: slam .75s cubic-bezier(.2,.9,.3,1.25) forwards, shimmer 2.2s linear infinite; }
+  #celBig.rainbow { text-shadow: none; }
+  .rainbow .ch { background: linear-gradient(90deg, #ff4d4d, #ffb84d, #fff04d, #4dff88, #4dd2ff, #9b6bff, #ff4dd8, #ff4d4d);
+            background-size: 400% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+            filter: drop-shadow(0 0 6px rgba(0,0,0,.9)) drop-shadow(0 0 14px rgba(255,255,255,.35)); }
+  .rainbow .ch.drop { animation: dropIn .7s cubic-bezier(.25,1.4,.5,1) forwards, shimmer 3s linear .7s infinite; }
+
+  @keyframes slam { 0% { transform: scale(3.2); opacity: 0; } 55% { transform: scale(.88); opacity: 1; } 75% { transform: scale(1.07); } 100% { transform: scale(1); opacity: 1; } }
+  @keyframes dropIn { 0% { transform: translateY(-760px) rotate(-25deg); opacity: 0; } 70% { transform: translateY(18px) rotate(5deg); opacity: 1; } 100% { transform: none; opacity: 1; } }
+  @keyframes rise { 0% { transform: translateY(40px); opacity: 0; } 100% { transform: none; opacity: 1; } }
+  @keyframes heartbeat { 0%,100% { transform: scale(1); } 15% { transform: scale(1.12); } 30% { transform: scale(1); } 45% { transform: scale(1.08); } }
+  @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -200% 0; } }
+  @keyframes spin { to { transform: translate(-50%,-50%) rotate(360deg); } }
+  @keyframes ring { 0% { width: 40px; height: 40px; opacity: .95; border-width: 16px; } 100% { width: 1500px; height: 1500px; opacity: 0; border-width: 2px; } }
+  @keyframes flash { 0% { opacity: .9; } 100% { opacity: 0; } }
+  @keyframes borderPulse { 0%,100% { box-shadow: inset 0 0 50px 8px var(--c); } 50% { box-shadow: inset 0 0 150px 40px var(--c); } }
+
+  #conn { position: absolute; right: 14px; bottom: 10px; font-size: 16px; color: #555; }
+  #conn.ok { display: none; }
+</style>
+</head>
+<body>
+<div id="floor">
+<svg id="guides"></svg>
+<div id="dataWrap">
+  <div class="tile" data-t="status"><div id="lm">WAITING FOR PUREPLAY</div></div>
+
+  <div class="tile" data-t="hole"><div id="hole" class="row">
+    <div><span class="k">HOLE</span><span id="hNum">–</span></div>
+    <div><span class="k">PAR</span><span id="hPar">–</span></div>
+    <div><span class="k" id="hLenK">YDS</span><span id="hLen">–</span></div>
+    <div><span class="k">TO PIN</span><span id="hPin">–</span></div>
+  </div></div>
+
+  <div class="tile" data-t="player"><div id="player" class="row">
+    <div class="swatch" id="pSwatch"></div>
+    <div class="name" id="pName">Waiting for round</div>
+    <div class="meta" id="pMeta"></div>
+  </div></div>
+
+  <div class="tile" data-t="club"><div class="k">CLUB</div><div id="club">–</div></div>
+  <div class="tile" data-t="carry"><div class="k">CARRY</div><div id="carry">–</div></div>
+  <div class="tile stat" data-t="total"><div class="v"><span id="total">–</span><span class="u" id="uTot">yds</span></div><div class="k">TOTAL</div></div>
+  <div class="tile stat" data-t="offline"><div class="v" id="offline">–</div><div class="k">OFFLINE</div></div>
+  <div class="tile stat" data-t="ball"><div class="v"><span id="sBall">–</span><span class="u" id="uSpd">mph</span></div><div class="k">BALL SPEED</div></div>
+  <div class="tile stat" data-t="clubspd"><div class="v"><span id="sClub">–</span><span class="u" id="uSpd2">mph</span></div><div class="k">CLUB SPEED</div></div>
+  <div class="tile stat" data-t="smash"><div class="v" id="sSmash">–</div><div class="k">SMASH</div></div>
+  <div class="tile stat" data-t="launch"><div class="v"><span id="sLaunch">–</span><span class="u">°</span></div><div class="k">LAUNCH</div></div>
+  <div class="tile stat" data-t="spin"><div class="v" id="sSpin">–</div><div class="k">SPIN RPM</div></div>
+  <div class="tile stat" data-t="axis"><div class="v"><span id="sAxis">–</span><span class="u">°</span></div><div class="k">SPIN AXIS</div></div>
+  <div class="tile stat" data-t="apex"><div class="v"><span id="sApex">–</span><span class="u" id="uApex">ft</span></div><div class="k">APEX</div></div>
+  <div class="tile stat" data-t="desc"><div class="v"><span id="sDesc">–</span><span class="u">°</span></div><div class="k">DESCENT</div></div>
+  <div class="tile stat" data-t="path"><div class="v"><span id="sPath">–</span><span class="u">°</span></div><div class="k">CLUB PATH</div></div>
+
+  <div class="tile cond" data-t="wind">
+    <svg id="windArrow" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="rgba(255,255,255,.2)" stroke-width="4"/>
+      <path d="M50 12 L72 52 L56 48 L56 86 L44 86 L44 48 L28 52 Z" fill="#9fd3ff"/></svg>
+    <div class="ctext"><span class="k">WIND</span><span id="wind">–</span></div>
+  </div>
+  <div class="tile cond" data-t="lie">
+    <div class="ctext"><span class="k">LIE</span><span id="lie">–</span><br><span id="slope" style="font-size:22px;color:var(--dim)"></span></div>
+  </div>
+</div><!-- /dataWrap -->
+
+<div id="celebrate">
+  <div id="celRays"></div>
+  <div id="celRings"></div>
+  <canvas id="celCanvas"></canvas>
+  <div id="celText">
+    <div id="celKicker"></div>
+    <div id="celBig"></div>
+    <div id="celSub"></div>
+    <div id="celName"></div>
+    <div id="celDetail"></div>
+  </div>
+  <div id="celFlash"></div>
+</div>
+<div id="lmMask"></div>
+</div><!-- /floor -->
+<div id="conn">connecting to OBS…</div>
+
+<script>
+(() => {
+  const q = new URLSearchParams(location.search);
+  const PW = q.get('pw') || '';
+  const PORT = q.get('port') || '4455';
+  const METRIC = (q.get('units') || 'imperial') === 'metric';
+  const PREVIEW = q.get('preview') === '1';   // embedded in calibrate.html: sample numbers, layout comes by postMessage
+  // bg=transparent: see-through background, for layering over other OBS sources (e.g. GSPro screen-capture crops).
+  // The launch monitor box stays solid black either way.
+  if (q.get('bg') === 'transparent') document.documentElement.style.setProperty('background', 'transparent'), document.body.style.background = 'transparent';
+  const FORCE_NO_NUMBERS = q.get('numbers') === '0';   // guides only (numbers come from somewhere else)
+  // layer=guides: only lines + hitting zone (put it UNDER other sources); layer=top: only launch monitor blackout +
+  // celebrations (put it ABOVE them). Default: everything in one page.
+  const LAYER = q.get('layer') || 'all';
+  // Floor size in pixels = the browser source size in OBS (default: 720x1280 portrait projector).
+  const W = Math.max(200, +q.get('w') || 720), H = Math.max(200, +q.get('h') || 1280);
+  document.documentElement.style.setProperty('--fw', W + 'px');
+  document.documentElement.style.setProperty('--fh', H + 'px');
+  { const g = document.getElementById('guides'); g.setAttribute('width', W); g.setAttribute('height', H); g.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const c = document.getElementById('celCanvas'); c.width = W; c.height = H;
+    const r = document.getElementById('celRays'); r.style.width = r.style.height = Math.round(Math.max(W, H) * 1.35) + 'px'; }
+  const $ = id => document.getElementById(id);
+
+  // ---- orientation ----
+  const t = [];
+  if (q.get('rotate') === '180') t.push('rotate(180deg)');
+  if (q.get('mirror') === '1') t.push('scaleX(-1)');
+  if (t.length) $('floor').style.transform = t.join(' ');
+
+  // ---- units ----
+  const dist = m => m == null ? null : (METRIC ? m : m * 1.09361);
+  const spd  = ms => ms == null ? null : (METRIC ? ms * 3.6 : ms * 2.23694);
+  const ht   = m => m == null ? null : (METRIC ? m : m * 3.28084);
+  const DU = METRIC ? 'm' : 'yds';
+  $('uSpd').textContent = $('uSpd2').textContent = METRIC ? 'km/h' : 'mph';
+  $('uApex').textContent = METRIC ? 'm' : 'ft';
+  $('uTot').textContent = DU;
+  const fmt = (v, d = 0) => (v == null || !isFinite(v) || Math.abs(v) > 1e6) ? '–' : Number(v).toFixed(d);
+
+  // Read "a.b.c" either as a flat key or a nested path.
+  const get = (o, path) => {
+    if (!o) return undefined;
+    if (path in o) return o[path];
+    return path.split('.').reduce((a, k) => (a == null ? undefined : a[k]), o);
+  };
+  const num = v => (typeof v === 'number' ? v : (v != null && v !== '' && !isNaN(+v) ? +v : null));
+
+  // ---- state ----
+  const players = {};
+  let currentPlayerId = null;
+  let holePar = null;
+
+  // Banner state. Launch monitors via OpenConnect never report "armed", so readiness comes
+  // from the game's own shot.ready_changed / readiness, and the launch monitor only flags offline.
+  const banner = { lmConnected: null, ready: null, inFlight: false };
+  function renderBanner() {
+    const el = $('lm'); el.className = '';
+    if (banner.lmConnected === false) { el.textContent = 'LAUNCH MONITOR OFFLINE'; el.classList.add('bad'); }
+    else if (banner.inFlight) { el.textContent = 'BALL IN FLIGHT'; el.classList.add('wait'); }
+    else if (banner.ready === true) { el.textContent = 'READY — SWING AWAY'; el.classList.add('ready'); }
+    else if (banner.ready === false) { el.textContent = 'WAIT…'; el.classList.add('wait'); }
+    else el.textContent = 'CONNECTED';
+    if (typeof renderGuides === 'function' && layout) renderGuides();   // hitting zone follows ready state
+  }
+  function setLM(d) {
+    const c = get(d, 'connected'); if (c != null) banner.lmConnected = !!c;
+    renderBanner();
+  }
+
+  // Pureplay sends club either as a name ("Driver") or as an object (shot.launched / shot.completed).
+  function setClub(v) {
+    let name = typeof v === 'string' ? v : (v && typeof v === 'object' ? (v.name || v.type || '') : '');
+    if (name) $('club').textContent = String(name).replace(/^Modern\s+/i, '').toUpperCase();
+  }
+
+  function renderPlayer() {
+    const p = players[currentPlayerId];
+    if (!p) return;
+    $('pName').textContent = p.name || 'Player';
+    $('pSwatch').style.background = p.color || 'var(--dim)';
+    const parts = [];
+    if (p.stroke != null) parts.push('Shot ' + p.stroke);
+    if (p.toPar != null) parts.push(p.toPar === 0 ? 'E' : (p.toPar > 0 ? '+' + p.toPar : String(p.toPar)));
+    $('pMeta').textContent = parts.join(' · ');
+    if (p.distToHoleM != null) $('hPin').textContent = fmt(dist(p.distToHoleM));
+  }
+
+  function setShotNumbers(d, projected) {
+    const carry = num(get(d, projected ? 'projected.carryM' : 'carryM'));
+    $('carry').textContent = fmt(dist(carry));
+    $('carry').classList.toggle('projected', !!projected);
+    const off = num(get(d, projected ? 'projected.offlineM' : 'offlineM'));
+    $('offline').textContent = off == null ? '–' : (Math.abs(off) < 0.5 ? 'ON LINE' : fmt(dist(Math.abs(off))) + ' ' + DU + (off < 0 ? ' L' : ' R'));
+    const ball = num(get(d, 'measured.ballSpeedMs')) ?? num(get(d, 'ballSpeedMs'));
+    $('sBall').textContent = fmt(spd(ball), 1);
+    $('sLaunch').textContent = fmt(num(get(d, 'measured.launchAngleDeg')) ?? num(get(d, 'launchAngleDeg')), 1);
+    $('sSpin').textContent = fmt(num(get(d, 'measured.totalSpinRpm')) ?? num(get(d, 'backSpinRpm')));
+    $('sAxis').textContent = fmt(num(get(d, 'measured.spinAxisDeg')), 1);
+    $('sApex').textContent = fmt(ht(num(get(d, projected ? 'projected.apexM' : 'apexM'))));
+    $('sDesc').textContent = fmt(num(get(d, projected ? 'projected.descentAngleDeg' : 'descentAngleDeg')), 1);
+    if (!projected) {
+      $('total').textContent = fmt(dist(num(get(d, 'totalM'))));
+      $('sClub').textContent = fmt(spd(num(get(d, 'club.headSpeedMs'))), 1);
+      $('sSmash').textContent = fmt(num(get(d, 'club.smashFactor')), 2);
+      $('sPath').textContent = fmt(num(get(d, 'club.pathDeg')), 1);
+    } else {
+      $('total').textContent = '…';
+      ['sClub', 'sSmash', 'sPath'].forEach(id => $(id).textContent = '–');
+    }
+  }
+
+  // ================= Floor layout: launch monitor mask, hitting zone, alignment =================
+  // All coordinates are floor pixels (W x H, from the w= / h= URL options). Set live from calibrate.html via obs-websocket.
+  const DEFAULT_LAYOUT = {
+    v: 1,
+    lm:   { x: Math.round(W / 2 - 110), y: H - 220, w: 220, h: 130, show: true },   // launch monitor: always projected black
+    zone: { x: Math.round(W / 2 - 60), y: H - 400, w: 120, h: 120, show: true },    // where the ball goes
+    aimDeg: 0,               // target line direction, 0 = toward top of the projected image
+    lines: true,             // target line + arrows
+    stance: true,            // foot line parallel to target line
+    stanceOffset: 190,       // px from ball to foot line
+    stanceSide: -1,          // -1 = golfer on the left side of the line (as seen in the image), 1 = right
+    ballLine: true,          // perpendicular line through the ball (ball position)
+    numbers: true,           // show the number tiles at all
+    guideText: true,         // words on the floor guides (FEET, and LAUNCH MONITOR / HITTING ZONE while calibrating)
+    pad: 24,
+    calib: false,
+    // tiles: { id: { x, y, s, show, label } } — filled by autoArrange() when missing
+  };
+  const TILE_IDS = ['status', 'hole', 'player', 'club', 'carry', 'total', 'offline', 'ball', 'clubspd', 'smash',
+                    'launch', 'spin', 'axis', 'apex', 'desc', 'path', 'wind', 'lie'];
+  const tileEl = id => document.querySelector(`.tile[data-t="${id}"]`);
+  let layout = JSON.parse(JSON.stringify(DEFAULT_LAYOUT));
+  if (!PREVIEW) try { const s = localStorage.getItem('ppFloorLayout'); if (s) layout = Object.assign(layout, JSON.parse(s)); } catch (e) {}
+
+  function zoneColor() {
+    if (q.get('zone') === 'green') return '#36e07a';   // no game events (e.g. GSPro): always "ready" green
+    if (banner.lmConnected === false) return '#ff5151';
+    if (banner.inFlight) return '#ffc23d';
+    if (banner.ready === true) return '#36e07a';
+    return '#ffc23d';
+  }
+
+  function renderGuides() {
+    const L = layout, svg = $('guides');
+    const z = L.zone, cxp = z.x + z.w / 2, cyp = z.y + z.h / 2;
+    const a = (L.aimDeg || 0) * Math.PI / 180;
+    const dir = [Math.sin(a), -Math.cos(a)], perp = [Math.cos(a), Math.sin(a)];
+    const P = (t, s = 0) => [cxp + dir[0] * t + perp[0] * s, cyp + dir[1] * t + perp[1] * s];
+    const line = (p1, p2, attrs) => `<line x1="${p1[0]}" y1="${p1[1]}" x2="${p2[0]}" y2="${p2[1]}" ${attrs}/>`;
+    const col = zoneColor();
+    let h = '';
+    if (L.calib) {
+      for (let x = 0; x <= W; x += 60) h += line([x, 0], [x, H], `stroke="rgba(255,255,255,.14)" stroke-width="1"`);
+      for (let y = 0; y <= H; y += 60) h += line([0, y], [W, y], `stroke="rgba(255,255,255,.14)" stroke-width="1"`);
+      h += line([W / 2, 0], [W / 2, H], `stroke="rgba(255,255,255,.45)" stroke-width="2"`) + line([0, H / 2], [W, H / 2], `stroke="rgba(255,255,255,.45)" stroke-width="2"`);
+      h += `<rect x="2" y="2" width="${W - 4}" height="${H - 4}" fill="none" stroke="#4dd2ff" stroke-width="4"/>`;
+    }
+    if (L.lines) {
+      h += line(P(-Math.max(z.w, z.h) / 2 - 30), P(-(W + H)), `stroke="rgba(255,255,255,.35)" stroke-width="3" stroke-dasharray="6 14"`);
+      h += line(P(Math.max(z.w, z.h) / 2 + 10), P(W + H), `stroke="rgba(255,255,255,.75)" stroke-width="4" stroke-dasharray="24 16"`);
+      for (const t of [z.h / 2 + 70, z.h / 2 + 130, z.h / 2 + 190]) {   // chevrons pointing at the target
+        const tip = P(t), l = P(t - 26, -22), r = P(t - 26, 22);
+        h += `<polyline points="${l} ${tip} ${r}" fill="none" stroke="#9fd3ff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>`;
+      }
+    }
+    if (L.ballLine) h += line(P(0, -z.w / 2 - 20), P(0, -L.stanceOffset * 1.15), `stroke="rgba(255,255,255,.3)" stroke-width="3" stroke-dasharray="4 10"`);
+    if (L.stance) {
+      const s = L.stanceOffset * (L.stanceSide || -1);
+      h += line(P(-230, s), P(230, s), `stroke="#ffffff" stroke-width="7" stroke-linecap="round" opacity=".85"`);
+      for (const t of [-230, 230]) h += line(P(t, s - 16), P(t, s + 16), `stroke="#ffffff" stroke-width="5" opacity=".85"`);
+      if (L.guideText !== false) h += `<text x="${P(0, s + (L.stanceSide || -1) * 36)[0]}" y="${P(0, s + (L.stanceSide || -1) * 36)[1] + 8}" fill="rgba(255,255,255,.6)" font-size="22" font-weight="700" text-anchor="middle" letter-spacing="3">FEET</text>`;
+    }
+    if (z.show !== false) {
+      // Solid fill (steady, not pulsing) so the launch monitor's camera sees a bright, even patch.
+      const fill = z.fill === 'status' ? col : (z.fill && z.fill !== 'none' ? z.fill : null);
+      if (fill) h += `<rect x="${z.x}" y="${z.y}" width="${z.w}" height="${z.h}" rx="18" fill="${fill}" fill-opacity="${z.fillOpacity ?? 1}"/>`;
+      h += `<rect x="${z.x}" y="${z.y}" width="${z.w}" height="${z.h}" rx="18" fill="none" stroke="${col}" stroke-width="6"
+              style="filter: drop-shadow(0 0 10px ${col})"><animate attributeName="opacity" values="1;.45;1" dur="1.6s" repeatCount="indefinite"/></rect>`;
+      if (z.reticle !== false) for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]])   // small crosshair ticks, centre left dark for the ball
+        h += line([cxp + dx * 14, cyp + dy * 14], [cxp + dx * 30, cyp + dy * 30], `stroke="${fill && fill.toLowerCase() === col ? '#000' : col}" stroke-width="4" stroke-linecap="round"`);
+      if (L.calib && L.guideText !== false) h += `<text x="${cxp}" y="${z.y - 12}" fill="${col}" font-size="20" font-weight="800" text-anchor="middle" letter-spacing="2">HITTING ZONE</text>`;
+    }
+    svg.innerHTML = LAYER === 'top' ? '' : h;
+  }
+
+  // Areas the numbers must stay off: launch monitor, hitting zone, the arrows, and where the golfer stands.
+  function obstacles(L) {
+    const out = [], pad = L.pad || 24, z = L.zone;
+    for (const b of [L.lm, z]) if (b) out.push([b.x - pad, b.y - pad, b.w + 2 * pad, b.h + 2 * pad]);
+    if (!z) return out;
+    const a = (L.aimDeg || 0) * Math.PI / 180, dir = [Math.sin(a), -Math.cos(a)], perp = [Math.cos(a), Math.sin(a)];
+    const cx0 = z.x + z.w / 2, cy0 = z.y + z.h / 2, P = (t, s) => [cx0 + dir[0] * t + perp[0] * s, cy0 + dir[1] * t + perp[1] * s];
+    const sq = (p, r) => out.push([p[0] - r, p[1] - r, 2 * r, 2 * r]);
+    if (L.lines) for (let t = z.h / 2 + 30; t <= z.h / 2 + 210; t += 30) sq(P(t, 0), 36);
+    if (L.stance) {   // the stance box: between the target line and the foot line
+      const s = L.stanceOffset * (L.stanceSide || -1), n = Math.max(1, Math.ceil(Math.abs(s) / 40));
+      for (let t = -240; t <= 240; t += 40) for (let i = 0; i <= n + 1; i++) sq(P(t, s * i / n), 30);
+    }
+    return out;
+  }
+  const hit = (r, o, g = 0) => r[0] < o[0] + o[2] + g && r[0] + r[2] + g > o[0] && r[1] < o[1] + o[3] + g && r[1] + r[3] + g > o[1];
+
+  function applyTileClasses(L) {
+    for (const id of TILE_IDS) {
+      const t = L.tiles[id], el = tileEl(id); if (!el || !t) continue;
+      el.classList.toggle('hide', t.show === false);
+      el.classList.toggle('nolabel', t.label === false);
+      el.classList.toggle('sel', !!L.calib && L.sel === id);
+      // x,y = top-left of the tile's on-floor footprint; r = 0/90/180/270 turns it clockwise inside that footprint.
+      const s = t.s || 1, r = rotOf(t), sw = el.offsetWidth * s, sh = el.offsetHeight * s;
+      const [ox, oy] = r === 90 ? [sh, 0] : r === 180 ? [sw, sh] : r === 270 ? [0, sw] : [0, 0];
+      el.style.transform = `translate(${t.x + ox}px, ${t.y + oy}px) rotate(${r}deg) scale(${s})`;
+    }
+  }
+  const rotOf = t => ((Math.round((t.r || 0) / 90) * 90) % 360 + 360) % 360;
+  function tileRects(L) {
+    const r = {};
+    for (const id of TILE_IDS) {
+      const t = L.tiles[id], el = tileEl(id); if (!el || !t) continue;
+      const s = t.s || 1, w = el.offsetWidth * s, h = el.offsetHeight * s, turned = rotOf(t) % 180 !== 0;
+      r[id] = [t.x, t.y, turned ? h : w, turned ? w : h, t.show !== false, rotOf(t)];
+    }
+    return r;
+  }
+
+  // Lay the tiles out automatically in the free space (used when no tiles are saved yet, and by "Auto-arrange").
+  function autoArrange(L) {
+    const prev = L.tiles || {};
+    const tiles = {};
+    for (const id of TILE_IDS) tiles[id] = Object.assign({ x: 10, y: 10, s: 1, show: true, label: id !== 'club' }, prev[id] || {});
+    const tmp = Object.assign({}, L, { tiles }); applyTileClasses(tmp);
+    const obs = obstacles(L), order = TILE_IDS.filter(id => tiles[id].show !== false);
+    const size = {};
+    for (const id of order) {
+      const w = tileEl(id).offsetWidth, h = tileEl(id).offsetHeight;
+      size[id] = rotOf(tiles[id]) % 180 ? [h, w] : [w, h];
+    }
+    // 8-px occupancy grid + prefix sums so each "is this spot free?" check is O(1).
+    const C = 8, GW = Math.ceil(W / C), GH = Math.ceil(H / C);
+    const mark = (g, r, gap) => {
+      const x0 = Math.max(0, Math.floor((r[0] - gap) / C)), y0 = Math.max(0, Math.floor((r[1] - gap) / C));
+      const x1 = Math.min(GW, Math.ceil((r[0] + r[2] + gap) / C)), y1 = Math.min(GH, Math.ceil((r[1] + r[3] + gap) / C));
+      for (let y = y0; y < y1; y++) g.fill(1, y * GW + x0, y * GW + Math.max(x0, x1));
+    };
+    const prefix = g => {
+      const p = new Int32Array((GW + 1) * (GH + 1));
+      for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++)
+        p[(y + 1) * (GW + 1) + x + 1] = g[y * GW + x] + p[y * (GW + 1) + x + 1] + p[(y + 1) * (GW + 1) + x] - p[y * (GW + 1) + x];
+      return p;
+    };
+    const busy = (p, cx, cy, cw, ch) => p[(cy + ch) * (GW + 1) + cx + cw] - p[cy * (GW + 1) + cx + cw] - p[(cy + ch) * (GW + 1) + cx] + p[cy * (GW + 1) + cx];
+    const base = new Uint8Array(GW * GH); obs.forEach(o => mark(base, o, 0));
+    let best = null;
+    for (let s = 1; s >= 0.5 - 1e-9; s -= 0.05) {
+      const g = base.slice(), pos = {}; let ok = true;
+      for (const id of order) {
+        const w = size[id][0] * s, h = size[id][1] * s, cw = Math.ceil(w / C), ch = Math.ceil(h / C);
+        const p = prefix(g); let found = null;
+        const xs = []; for (let cx = 1; cx + cw <= GW - 1; cx++) xs.push(cx);
+        xs.sort((a, b) => Math.abs(a * C + w / 2 - W / 2) - Math.abs(b * C + w / 2 - W / 2));   // prefer centred
+        for (let cy = 1; cy + ch <= GH - 1 && !found; cy++)
+          for (const cx of xs) if (!busy(p, cx, cy, cw, ch)) { found = [cx * C, cy * C, w, h]; break; }
+        if (!found) { ok = false; break; }
+        pos[id] = found; mark(g, found, 12);
+      }
+      if (ok) { best = { s, pos }; break; }
+    }
+    for (const id of order) {
+      if (best) Object.assign(tiles[id], { x: Math.round(best.pos[id][0]), y: Math.round(best.pos[id][1]), s: +best.s.toFixed(2) });
+      else tiles[id].s = 0.5;
+    }
+    return tiles;
+  }
+
+  function applyLayout() {
+    const L = layout, m = $('lmMask');
+    if (L.lm && L.lm.show !== false && LAYER !== 'guides') {
+      Object.assign(m.style, { display: 'block', left: L.lm.x + 'px', top: L.lm.y + 'px', width: L.lm.w + 'px', height: L.lm.h + 'px' });
+      m.className = L.calib ? 'calib' + (L.guideText === false ? ' notext' : '') : '';
+    } else m.style.display = 'none';
+    $('dataWrap').classList.toggle('off', L.numbers === false || FORCE_NO_NUMBERS);
+    applyTileClasses(L);
+    renderGuides();
+    if (PREVIEW) parent.postMessage({ pp: 'rects', rects: tileRects(L) }, '*');
+  }
+
+  let wsRef = null, calibSeen = 0;
+  function setLayout(next, persist) {
+    layout = Object.assign(JSON.parse(JSON.stringify(DEFAULT_LAYOUT)), next || {});
+    if (layout.data === 'off' && next && next.numbers === undefined) layout.numbers = false;   // older saved layouts
+    if (!layout.tiles) layout.tiles = autoArrange(layout);
+    else for (const id of TILE_IDS) if (!layout.tiles[id]) layout.tiles[id] = { x: 10, y: 10, s: 1, show: false, label: true };
+    if (layout.calib) calibSeen = Date.now();
+    if (persist) try { localStorage.setItem('ppFloorLayout', JSON.stringify(Object.assign({}, layout, { calib: false }))); } catch (e) {}
+    applyLayout();
+  }
+  // If the calibration page closes without saying so, drop the grid after 8 s.
+  setInterval(() => { if (layout.calib && Date.now() - calibSeen > 8000) { layout.calib = false; applyLayout(); } }, 2000);
+  window.ppSetLayout = setLayout;
+
+  // ================= Celebrations =================
+  const TIERS = {
+    birdie:    { label: ['BIRDIE'], sub: '−1', c: '#36e0c8', colors: ['#36e0c8', '#ffffff', '#7fd6ff', '#b6fff0'],
+                 dur: 7000, flashes: 2, confetti: 170, fireworks: 0, rays: null, kickers: ['NICE BIRDIE', 'UNDER PAR', 'DIALED IN'] },
+    eagle:     { label: ['EAGLE'], sub: '−2', c: '#ffc83d', colors: ['#ffd34d', '#ffb000', '#fff3c4', '#ffffff', '#ff9a3d'],
+                 dur: 9000, flashes: 3, confetti: 300, fireworks: 3, rays: 'gold', gold: true, kickers: ['SOARING', 'WHAT A HOLE', 'EAGLE EYE'] },
+    albatross: { label: ['ALBA', 'TROSS'], sub: '−3', c: '#ff4dd8', colors: null, dur: 14000, flashes: 5, confetti: 0, rain: true,
+                 fireworks: Infinity, rays: 'rainbow', rainbow: true, pulse: true, kickers: ['ONCE IN A LIFETIME'] },
+    ace:       { label: ['HOLE', 'IN ONE'], sub: 'ACE', c: '#ffffff', colors: null, dur: 15000, flashes: 6, confetti: 0, rain: true,
+                 fireworks: Infinity, rays: 'rainbow', rainbow: true, pulse: true, kickers: ['UNBELIEVABLE', 'LEGENDARY', 'ARE YOU KIDDING?!'] },
+  };
+  const RAINBOW = ['#ff4d4d', '#ffb84d', '#fff04d', '#4dff88', '#4dd2ff', '#9b6bff', '#ff4dd8'];
+
+  function tierFor(result, strokes) {
+    const r = String(result || '').replace(/[\s_-]/g, '').toLowerCase();
+    if (strokes === 1 || r === 'holeinone' || r === 'ace') return 'ace';
+    if (/albatross|doubleeagle|condor/.test(r)) return 'albatross';
+    if (r.includes('eagle')) return 'eagle';
+    if (r.includes('birdie')) return 'birdie';
+    return null;
+  }
+
+  // --- particles ---
+  const cv = $('celCanvas'), cx = cv.getContext('2d');
+  let parts = [], rafOn = false, spawnTimers = [];
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+  function confettiBurst(n, colors, x = W / 2, y = H * 0.44) {
+    for (let i = 0; i < n; i++) {
+      const a = rnd(0, Math.PI * 2), s = rnd(6, 22);
+      parts.push({ k: 'c', x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 8, r: rnd(0, 6.3), vr: rnd(-.3, .3),
+        w: rnd(10, 20), h: rnd(6, 11), col: pick(colors), life: 1, decay: rnd(.0035, .007) });
+    }
+  }
+  function confettiRain(n, colors) {
+    for (let i = 0; i < n; i++)
+      parts.push({ k: 'c', x: rnd(0, W), y: rnd(-60, -10), vx: rnd(-1.5, 1.5), vy: rnd(2, 6), r: rnd(0, 6.3), vr: rnd(-.25, .25),
+        w: rnd(10, 18), h: rnd(6, 10), col: pick(colors), life: 1, decay: .003 });
+  }
+  function firework(colors, x = rnd(W * .15, W * .85), y = rnd(H * .12, H * .6)) {
+    const col = pick(colors), n = 90;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2 + rnd(-.05, .05), s = rnd(3, 11);
+      parts.push({ k: 's', x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, col: Math.random() < .2 ? '#ffffff' : col,
+        life: 1, decay: rnd(.011, .02), px: x, py: y });
+    }
+  }
+  function tick() {
+    cx.clearRect(0, 0, W, H);
+    cx.globalCompositeOperation = 'lighter';
+    parts = parts.filter(p => p.life > 0 && p.y < H + 80);
+    for (const p of parts) {
+      if (p.k === 'c') {
+        p.vx *= .985; p.vy = p.vy * .985 + .32; p.x += p.vx + Math.sin(p.r * 2) * .6; p.y += p.vy; p.r += p.vr; p.life -= p.decay;
+        cx.save(); cx.globalAlpha = Math.min(1, p.life * 2); cx.translate(p.x, p.y); cx.rotate(p.r);
+        cx.scale(1, Math.abs(Math.cos(p.r * 1.7)) + .15); cx.fillStyle = p.col; cx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); cx.restore();
+      } else {
+        p.px = p.x; p.py = p.y; p.vx *= .965; p.vy = p.vy * .965 + .09; p.x += p.vx; p.y += p.vy; p.life -= p.decay;
+        cx.globalAlpha = Math.max(0, p.life); cx.strokeStyle = p.col; cx.lineWidth = 3.2 * p.life + .8;
+        cx.beginPath(); cx.moveTo(p.px - p.vx * 2.5, p.py - p.vy * 2.5); cx.lineTo(p.x, p.y); cx.stroke();
+      }
+    }
+    cx.globalAlpha = 1; cx.globalCompositeOperation = 'source-over';
+    if (parts.length || celActive) requestAnimationFrame(tick); else rafOn = false;
+  }
+  const startRaf = () => { if (!rafOn) { rafOn = true; requestAnimationFrame(tick); } };
+
+  function flashSeq(count, colors) {   // ≤3 flashes/sec (photosensitivity-safe pacing)
+    for (let i = 0; i < count; i++) spawnTimers.push(setTimeout(() => {
+      const f = $('celFlash'); f.style.background = colors[i % colors.length];
+      f.classList.remove('go'); void f.offsetWidth; f.classList.add('go');
+    }, 120 + i * 380));
+  }
+  function rings(n, gap) {
+    const host = $('celRings'); host.innerHTML = '';
+    for (let i = 0; i < n; i++) { const r = document.createElement('i'); r.style.animationDelay = (i * gap) + 'ms'; host.appendChild(r); }
+  }
+  function fitBig(el) {
+    let s = 190; el.style.fontSize = s + 'px';
+    while ((el.scrollWidth > W - 70) && s > 50) { s -= 6; el.style.fontSize = s + 'px'; }
+  }
+  function animateIn(el, cls, delay) { el.className = ''; el.style.animationDelay = delay + 'ms'; void el.offsetWidth; el.className = cls; }
+
+  let celTimer, celActive = false, lastCel = { key: '', t: 0 };
+  function celebrate(tier, info = {}) {
+    const T = TIERS[tier]; if (!T || LAYER === 'guides') return;
+    const root = $('celebrate');
+    spawnTimers.forEach(clearTimeout); spawnTimers = []; parts = [];
+    const colors = T.colors || RAINBOW;
+    root.style.setProperty('--c', T.c);
+    root.className = 'show' + (T.rays ? ' rays' : '') + (T.pulse ? ' pulse' : '');
+    $('celRays').style.background = T.rays === 'gold'
+      ? 'repeating-conic-gradient(rgba(255,200,60,.9) 0 6deg, transparent 6deg 18deg)'
+      : 'repeating-conic-gradient(#ff4d4d 0 5deg, transparent 5deg 15deg, #ffd24d 15deg 20deg, transparent 20deg 30deg, #4dff88 30deg 35deg, transparent 35deg 45deg, #4dd2ff 45deg 50deg, transparent 50deg 60deg, #b36bff 60deg 65deg, transparent 65deg 75deg)';
+
+    // text
+    const big = $('celBig');
+    big.style.opacity = ''; big.style.animationDelay = '';
+    big.className = T.gold ? 'gold' : (T.rainbow ? 'rainbow' : '');
+    big.innerHTML = T.label.map(line => '<span class="line">' +
+      [...line].map(ch => `<span class="ch">${ch === ' ' ? '&nbsp;' : ch}</span>`).join('') + '</span>').join('');
+    fitBig(big);
+    const chars = big.querySelectorAll('.ch');
+    if (T.rainbow) chars.forEach((c, i) => { c.style.animationDelay = (500 + i * 110) + 'ms'; c.style.backgroundPosition = (i * 12) + '% 0'; c.classList.add('drop'); });
+    else { chars.forEach(c => c.style.opacity = 1); big.style.opacity = 0; animateIn(big, big.className + ' slam', 150); }
+    const textDelay = T.rainbow ? 500 + chars.length * 110 + 300 : 650;
+    $('celKicker').textContent = pick(T.kickers); animateIn($('celKicker'), 'rise', T.rainbow ? 200 : 80);
+    $('celSub').textContent = T.sub; animateIn($('celSub'), 'beat', textDelay);
+    $('celName').textContent = info.name || ''; animateIn($('celName'), 'rise', textDelay + 250);
+    $('celDetail').textContent = info.detail || ''; animateIn($('celDetail'), 'rise', textDelay + 450);
+
+    // effects
+    celActive = true; startRaf();
+    flashSeq(T.flashes, T.rainbow ? RAINBOW : [T.c, '#ffffff']);
+    rings(T.rainbow ? 5 : (tier === 'eagle' ? 4 : 3), 260);
+    if (T.confetti) spawnTimers.push(setTimeout(() => confettiBurst(T.confetti, colors), 450));
+    if (tier === 'eagle') spawnTimers.push(setTimeout(() => confettiBurst(140, colors, W / 2, H * 0.3), 1400));
+    if (T.rain) { const iv = setInterval(() => confettiRain(7, colors), 90); spawnTimers.push(iv); }
+    if (T.fireworks === Infinity) {
+      const iv = setInterval(() => { firework(colors); if (Math.random() < .5) firework(colors); }, 650); spawnTimers.push(iv);
+    } else for (let i = 0; i < T.fireworks; i++) spawnTimers.push(setTimeout(() => firework(colors), 900 + i * 700));
+
+    clearTimeout(celTimer);
+    celTimer = setTimeout(() => {
+      spawnTimers.forEach(t => { clearTimeout(t); clearInterval(t); }); spawnTimers = [];
+      celActive = false; root.className = '';
+    }, T.dur);
+  }
+  window.ppCelebrate = (tier, name, detail) => celebrate(tier, { name: name || 'Player 1', detail: detail || 'HOLE 7 · PAR 4' });
+
+  function handle(type, d) {
+    d = d || {};
+    switch (type) {
+      case 'launch_monitor.ready_changed':
+      case 'launch_monitor.disarmed':
+        setLM(d); break;
+      case 'state.snapshot': {
+        const lm = get(d, 'launchMonitor'); if (lm) setLM(lm);
+        const h = get(d, 'hole');
+        if (h && typeof h === 'object') handle('hole.started', Object.assign({ holeNumber: h.number }, h));
+        const s = get(d, 'settings'); if (s && typeof s === 'object') handle('match.started', { settings: s });
+        const ps = get(d, 'players'); if (Array.isArray(ps)) ps.forEach(p => handle('player.joined', p));
+        const turn = get(d, 'turn'); if (turn && turn.activeShooterId != null) currentPlayerId = turn.activeShooterId;
+        const shot = get(d, 'shot');
+        if (shot && typeof shot === 'object') {
+          const p = players[shot.playerId ?? currentPlayerId]; if (p && shot.strokeNumber != null) p.stroke = shot.strokeNumber;
+        }
+        const pl = players[currentPlayerId]; if (pl) setClub(pl.club);
+        renderPlayer();
+        const lie = get(d, 'lie'); if (lie && typeof lie === 'object') handle('lie.changed', lie);
+        const rd = get(d, 'readiness'); if (rd) handle('shot.ready_changed', rd);
+        break;
+      }
+      case 'shot.ready_changed':
+        banner.ready = !!get(d, 'ready'); if (banner.ready) banner.inFlight = false; renderBanner(); break;
+      case 'phase.changed': {
+        const cur = String(get(d, 'current') || '');
+        banner.inFlight = /Resolve|Flight/i.test(cur); renderBanner(); break;
+      }
+      case 'match.started': {
+        const ws = num(get(d, 'settings.conditions.windSpeedMs')), wd = num(get(d, 'settings.conditions.windTowardDeg'));
+        if (ws != null) $('wind').textContent = ws < 0.3 ? 'Calm' : fmt(spd(ws)) + (METRIC ? ' km/h' : ' mph');
+        if (wd != null) $('windArrow').style.transform = `rotate(${wd}deg)`;
+        break;
+      }
+      case 'hole.started': {
+        $('hNum').textContent = get(d, 'holeNumber') ?? '–';
+        holePar = num(get(d, 'par')); $('hPar').textContent = holePar ?? '–';
+        const yds = num(get(d, 'yards'));
+        $('hLenK').textContent = METRIC ? 'M' : 'YDS';
+        $('hLen').textContent = yds == null ? '–' : (METRIC ? fmt(yds / 1.09361) : fmt(yds));
+        $('hPin').textContent = $('hLen').textContent;
+        break;
+      }
+      case 'player.joined': {
+        const id = get(d, 'playerId');
+        players[id] = Object.assign(players[id] || {}, {
+          name: get(d, 'name'), color: get(d, 'color'), toPar: num(get(d, 'toPar')), club: get(d, 'club'),
+          distToHoleM: num(get(d, 'distanceToHoleM')), isLocal: get(d, 'isLocal')
+        });
+        if (currentPlayerId == null) currentPlayerId = id;
+        renderPlayer(); break;
+      }
+      case 'turn.changed':
+        currentPlayerId = get(d, 'currentPlayerId'); renderPlayer(); break;
+      case 'player.club_changed':
+        setClub(get(d, 'current')); break;
+      case 'shot.initialized': {
+        const id = get(d, 'playerId'); currentPlayerId = id ?? currentPlayerId;
+        const p = players[currentPlayerId] = players[currentPlayerId] || {};
+        p.stroke = num(get(d, 'strokeNumber')); p.distToHoleM = num(get(d, 'distanceToHoleM'));
+        setClub(get(d, 'club'));
+        renderPlayer(); break;
+      }
+      case 'lie.changed': {
+        const surf = get(d, 'surface'); if (surf) $('lie').textContent = String(surf).replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        const lr = num(get(d, 'slopeLeftRightDeg')), ud = num(get(d, 'slopeUpDownDeg'));
+        const bits = [];
+        if (lr != null && Math.abs(lr) >= 0.5) bits.push('L/R ' + fmt(lr, 1) + '°');
+        if (ud != null && Math.abs(ud) >= 0.5) bits.push('U/D ' + fmt(ud, 1) + '°');
+        const el = num(get(d, 'elevationToPinM'));
+        if (el != null && Math.abs(el) >= 1) bits.push((el > 0 ? '▲ ' : '▼ ') + fmt(ht(Math.abs(el))) + (METRIC ? ' m' : ' ft'));
+        $('slope').textContent = bits.length ? bits.join('  ·  ') : 'Flat';
+        break;
+      }
+      case 'shot.launched':
+        setClub(get(d, 'club'));
+        setShotNumbers(d, true); break;
+      case 'shot.completed': {
+        setShotNumbers(d, false);
+        const p = players[get(d, 'playerId') ?? currentPlayerId];
+        if (p) { p.distToHoleM = num(get(d, 'endDistToHoleM')); renderPlayer(); }
+        break;
+      }
+      case 'score.updated': {
+        const p = players[get(d, 'playerId')];
+        if (p) { const tp = num(get(d, 'grossToPar')); if (tp != null) p.toPar = tp; renderPlayer(); }
+        if (get(d, 'holedOut') && get(d, 'reason') !== 'snapshot') {
+          const strokes = num(get(d, 'holeStrokes'));
+          const tier = tierFor(get(d, 'holeResult'), strokes);
+          // score.updated can arrive more than once per hole-out; celebrate once per player+hole.
+          const key = `${get(d, 'playerId')}-${get(d, 'holeNumber')}-${get(d, 'matchId')}`;
+          if (tier && !(lastCel.key === key && Date.now() - lastCel.t < 60000)) {
+            lastCel = { key, t: Date.now() };
+            const hole = get(d, 'holeNumber') ?? $('hNum').textContent;
+            const bits = [`HOLE ${hole}`]; if (holePar) bits.push(`PAR ${holePar}`);
+            if (strokes) bits.push(`${strokes} ${strokes === 1 ? 'STROKE' : 'STROKES'}`);
+            celebrate(tier, { name: p && p.name ? p.name : '', detail: bits.join(' · ') });
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // ---- obs-websocket v5 client ----
+  async function sha256b64(str) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return btoa(String.fromCharCode(...new Uint8Array(buf)));
+  }
+
+  function unwrap(ed) {
+    // VendorEvent eventData: { vendorName, eventType, eventData }
+    let type = ed.eventType, data = ed.eventData;
+    if (data && typeof data === 'object') {
+      if (!type && (data.event || data.type)) type = data.event || data.type;
+      if (data.data && typeof data.data === 'object' && Object.keys(data).length <= 6) data = data.data;
+    }
+    return [type, data];
+  }
+
+  function connect() {
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+    ws.onmessage = async (msg) => {
+      const m = JSON.parse(msg.data);
+      if (m.op === 0) {
+        const ident = { rpcVersion: 1, eventSubscriptions: 1 | 512 }; // General | Vendors
+        if (m.d.authentication) {
+          const { challenge, salt } = m.d.authentication;
+          ident.authentication = await sha256b64((await sha256b64(PW + salt)) + challenge);
+        }
+        ws.send(JSON.stringify({ op: 1, d: ident }));
+      } else if (m.op === 2) {
+        $('conn').className = 'ok';
+        // Load the saved floor layout from the OBS profile (written by calibrate.html).
+        ws.send(JSON.stringify({ op: 6, d: { requestType: 'GetPersistentData', requestId: 'layout',
+          requestData: { realm: 'OBS_WEBSOCKET_DATA_REALM_PROFILE', slotName: 'ppFloorLayout' } } }));
+      } else if (m.op === 7 && m.d.requestId === 'layout') {
+        const v = m.d.responseData && m.d.responseData.slotValue;
+        if (v && typeof v === 'object') setLayout(Object.assign({}, v, { calib: false }), true);
+      } else if (m.op === 5 && m.d.eventType === 'CustomEvent' && m.d.eventData && m.d.eventData.pp === 'floorLayout') {
+        setLayout(m.d.eventData.layout, !m.d.eventData.layout.calib || m.d.eventData.save);
+      } else if (m.op === 5 && m.d.eventType === 'CustomEvent' && m.d.eventData && m.d.eventData.pp === 'celebrate') {
+        celebrate(m.d.eventData.tier, { name: m.d.eventData.name || (players[currentPlayerId] || {}).name || 'Test Golfer', detail: 'TEST CELEBRATION' });
+      } else if (m.op === 5 && m.d.eventType === 'VendorEvent' && m.d.eventData && m.d.eventData.vendorName === 'pureplay') {
+        const [type, data] = unwrap(m.d.eventData);
+        try { handle(type, data); } catch (e) { console.error('pureplay event', type, e); }
+      }
+    };
+    ws.onclose = (e) => {
+      $('conn').className = '';
+      $('conn').textContent = e.code === 4009 ? 'OBS websocket: wrong password (pw=…)' : 'reconnecting to OBS…';
+      setTimeout(connect, 3000);
+    };
+    ws.onerror = () => {};
+  }
+
+  // ---- demo mode ----
+  function demo() {
+    $('conn').className = 'ok';
+    handle('match.started', { settings: { conditions: { windSpeedMs: 4.2, windTowardDeg: 35 } } });
+    handle('hole.started', { holeNumber: 7, par: 4, yards: 412 });
+    handle('player.joined', { playerId: 1, name: 'Player 1', color: '#36e07a', toPar: -1, distanceToHoleM: 376 });
+    handle('lie.changed', { surface: 'tee', slopeLeftRightDeg: 0, slopeUpDownDeg: 0, elevationToPinM: -4 });
+    let n = 0;
+    const shot = () => {
+      n++;
+      handle('launch_monitor.ready_changed', { connected: true });
+      handle('shot.ready_changed', { ready: true });
+      setTimeout(() => {
+        handle('phase.changed', { current: 'ResolveShot' });
+        setTimeout(() => { handle('phase.changed', { current: 'AwaitShot' }); handle('shot.ready_changed', { ready: true }); }, 3000);
+        const carry = 200 + Math.random() * 60, ball = 62 + Math.random() * 8;
+        handle('shot.initialized', { playerId: 1, strokeNumber: (n % 4) + 1, club: 'Driver', distanceToHoleM: 376 });
+        handle('shot.launched', { club: 'Driver', measured: { ballSpeedMs: ball, launchAngleDeg: 12.4, totalSpinRpm: 2650, spinAxisDeg: -3.2 }, projected: { carryM: carry, offlineM: -6, apexM: 31, descentAngleDeg: 38 } });
+        setTimeout(() => handle('shot.completed', { playerId: 1, carryM: carry, totalM: carry + 18, offlineM: -4.6, apexM: 30.2, descentAngleDeg: 37.5, endDistToHoleM: 376 - carry - 18,
+          measured: { ballSpeedMs: ball, launchAngleDeg: 12.4, totalSpinRpm: 2650, spinAxisDeg: -3.2 }, club: { headSpeedMs: ball / 1.48, smashFactor: 1.48, pathDeg: 2.1 } }), 2500);
+        if (n % 3 === 0) {
+          const res = ['Birdie', 'Eagle', 'HoleInOne'][(n / 3 - 1) % 3];
+          setTimeout(() => handle('score.updated', { playerId: 1, holeNumber: n, holedOut: true, holeResult: res, holeStrokes: res === 'HoleInOne' ? 1 : 3, grossToPar: -2 }), 4000);
+        }
+      }, 1500);
+    };
+    shot(); setInterval(shot, 9000);
+  }
+
+  // ---- preview mode (inside calibrate.html) ----
+  function sample() {
+    $('conn').className = 'ok';
+    handle('match.started', { settings: { conditions: { windSpeedMs: 4.2, windTowardDeg: 35 } } });
+    handle('hole.started', { holeNumber: 7, par: 4, yards: 412 });
+    handle('player.joined', { playerId: 1, name: 'Player 1', color: '#36e07a', toPar: -1, distanceToHoleM: 376 });
+    handle('shot.initialized', { playerId: 1, strokeNumber: 1, club: 'Driver', distanceToHoleM: 376 });
+    handle('lie.changed', { surface: 'tee', slopeLeftRightDeg: 0, slopeUpDownDeg: 0, elevationToPinM: -4 });
+    handle('launch_monitor.ready_changed', { connected: true });
+    handle('shot.ready_changed', { ready: true });
+    handle('shot.completed', { playerId: 1, carryM: 224, totalM: 240.5, offlineM: -5.5, apexM: 30.2, descentAngleDeg: 37.5,
+      measured: { ballSpeedMs: 68.1, launchAngleDeg: 12.4, totalSpinRpm: 2650, spinAxisDeg: -3.2 }, club: { headSpeedMs: 46, smashFactor: 1.48, pathDeg: 2.1 } });
+    handle('shot.ready_changed', { ready: true });
+  }
+  if (PREVIEW) {
+    window.addEventListener('message', (e) => {
+      const m = e.data || {};
+      if (m.pp === 'layout') setLayout(m.layout, false);
+      else if (m.pp === 'arrange') {
+        const L = Object.assign(JSON.parse(JSON.stringify(DEFAULT_LAYOUT)), m.layout || {});
+        const tiles = autoArrange(L);
+        applyLayout();
+        parent.postMessage({ pp: 'arranged', tiles }, '*');
+      }
+    });
+  }
+
+  setLayout(layout, false);
+  window.ppHandle = handle;   // for testing: ppHandle('shot.completed', {...})
+  if (PREVIEW) { sample(); applyLayout(); parent.postMessage({ pp: 'ready' }, '*'); }
+  else if (q.get('demo') === '1') demo(); else if (q.get('offline') !== '1') connect();
+})();
+</script>
+</body>
+</html>

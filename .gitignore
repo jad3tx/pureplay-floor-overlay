@@ -1,0 +1,7 @@
+# Never commit shortcuts or bookmarks that contain your obs-websocket password
+*.url
+*.lnk
+.claude/
+Thumbs.db
+desktop.ini
+.DS_Store

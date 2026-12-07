@@ -1,0 +1,75 @@
+[
+  {
+    "id": "c92c1a45dc1bafcf",
+    "name": "Round start: camera scene + replay buffer",
+    "enabled": true,
+    "trigger": "match.started",
+    "conditions": [],
+    "actions": [
+      { "type": "scene.switch", "params": { "scene": "Simulator Camera", "target": "program" } },
+      { "type": "output.replay_buffer", "params": { "mode": "start" } }
+    ]
+  },
+  {
+    "id": "eb3fe615b8cea61a",
+    "name": "Keep replay buffer running",
+    "enabled": true,
+    "trigger": "shot.initialized",
+    "conditions": [],
+    "actions": [
+      { "type": "output.replay_buffer", "params": { "mode": "start" } }
+    ]
+  },
+  {
+    "id": "a3bab667338a2a20",
+    "name": "Save swing clip (full swings)",
+    "enabled": true,
+    "trigger": "shot.completed",
+    "conditions": [ { "field": "isPutt", "op": "equals", "value": "false" } ],
+    "actions": [
+      { "type": "wait", "params": { "ms": 1500 } },
+      { "type": "output.replay_buffer", "params": { "mode": "save" } }
+    ]
+  },
+  {
+    "id": "b7bffcce3d34ead4",
+    "name": "Birdie sound",
+    "enabled": true,
+    "trigger": "score.updated",
+    "conditions": [
+      { "field": "reason", "op": "equals", "value": "hole_completed" },
+      { "field": "holeResult", "op": "equals", "value": "Birdie" }
+    ],
+    "actions": [
+      { "type": "audio.play_file", "params": { "file": "C:\\Windows\\Media\\chimes.wav" } }
+    ]
+  },
+  {
+    "id": "9599f8e65659f94d",
+    "name": "Eagle or better sound",
+    "enabled": true,
+    "trigger": "score.updated",
+    "conditions": [
+      { "field": "reason", "op": "equals", "value": "hole_completed" },
+      { "field": "holeResult", "op": "contains", "value": "Eagle" }
+    ],
+    "actions": [
+      { "type": "audio.play_file", "params": { "file": "C:\\Windows\\Media\\tada.wav" } }
+    ]
+  },
+  {
+    "id": "e96c6a63a82411f7",
+    "name": "Hole in one!",
+    "enabled": true,
+    "trigger": "score.updated",
+    "conditions": [
+      { "field": "reason", "op": "equals", "value": "hole_completed" },
+      { "field": "holeResult", "op": "equals", "value": "HoleInOne" }
+    ],
+    "actions": [
+      { "type": "audio.play_file", "params": { "file": "C:\\Windows\\Media\\tada.wav" } },
+      { "type": "wait", "params": { "ms": 1200 } },
+      { "type": "audio.play_file", "params": { "file": "C:\\Windows\\Media\\tada.wav" } }
+    ]
+  }
+]
