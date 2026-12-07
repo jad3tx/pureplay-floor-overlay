@@ -363,7 +363,7 @@
   document.querySelectorAll('[data-c]').forEach(b => b.onclick = () => broadcast({ pp: 'celebrate', tier: b.dataset.c }));
 
   syncControls(); draw();
-  if (q.get('offline') === '1') { loaded = true; setStatus('Offline preview (not connected to OBS)'); if (frameReady) arrange(); }
+  if (q.get('offline') === '1') { loaded = true; setStatus('Offline preview (not connected to OBS)', true); if (frameReady) arrange(); }
   else connect();
 })();
 </script>

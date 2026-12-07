@@ -13,6 +13,25 @@ Point a projector at the floor of your hitting bay and get:
 
 No install and no server: two HTML files that OBS loads as a Browser Source.
 
+## Screenshots
+
+**The calibration page:** drag tiles, turn them, toggle labels, and place the launch monitor box, hitting zone and guides while watching the floor.
+
+![Calibration page](docs/images/calibrate.png)
+
+**What goes on the floor** (portrait, as projected; sample data):
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/images/floor-numbers.png" width="200" alt="Shot numbers on the floor"><br><sub>Shot numbers and guides</sub></td>
+    <td align="center"><img src="docs/images/celebration-birdie.png" width="200" alt="Birdie celebration"><br><sub>Birdie</sub></td>
+    <td align="center"><img src="docs/images/celebration-eagle.png" width="200" alt="Eagle celebration"><br><sub>Eagle</sub></td>
+    <td align="center"><img src="docs/images/celebration-ace.png" width="200" alt="Hole-in-one celebration"><br><sub>Hole in one</sub></td>
+  </tr>
+</table>
+
+Celebrations are animated; these are single frames. The black rectangle is the launch monitor blackout box.
+
 ## Requirements
 
 - Windows PC with **Pureplay Golf** and **OBS Studio 30+** (obs-websocket 5 is built in).

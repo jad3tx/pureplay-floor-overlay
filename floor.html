@@ -22,6 +22,7 @@
     rotate=0|180   flip the whole image upside down (for projector orientation)
     mirror=1       mirror horizontally (rear/ceiling-mount projectors)
     demo=1         play fake shots so you can check alignment without hitting balls
+    celebrate=eagle  play one celebration on load (birdie | eagle | albatross | ace)
 -->
 <style>
   :root {
@@ -850,6 +851,8 @@
   window.ppHandle = handle;   // for testing: ppHandle('shot.completed', {...})
   if (PREVIEW) { sample(); applyLayout(); parent.postMessage({ pp: 'ready' }, '*'); }
   else if (q.get('demo') === '1') demo(); else if (q.get('offline') !== '1') connect();
+  // celebrate=birdie|eagle|albatross|ace: play one celebration on load (previews and screenshots)
+  if (q.get('celebrate')) setTimeout(() => celebrate(q.get('celebrate'), { name: 'Player 1', detail: 'HOLE 7 · PAR 4' }), 200);
 })();
 </script>
 </body>
